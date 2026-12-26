@@ -1,0 +1,186 @@
+namespace tabscan
+
+// X_OK accounts for the caller's permissions, including filesystem ACLs.
+priv extern service Permissions {
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+}
+
+priv fn executable(path: str) -> bool needs { Permissions } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? return false
+        Permissions.access(cpath, 1) == 0
+    }
+}
+
+// Completion's grep reads the entire file, including comments below code.
+priv fn metadata(path: str, file: str, mut data: std.bytes.Bytes, mut out: str) -> bool needs { std.sys.Fs } {
+    data.clear()
+    let _ = try { std.sys.Fs.read_into(path, mut data)? } catch { err => return false }
+    let bytes = data.view_of()
+    let size = data.len()
+    if std.bytes.find_byte(bytes, 0, size, 0) < size { return false }
+    let group = ""
+    let name = ""
+    let named = false
+    let aliases = ""
+    let pos: u64 = 0
+    while pos < size {
+        let start = std.bytes.find_byte(bytes, pos, size, 35)
+        if start == size { break }
+        pos = std.bytes.find_byte(bytes, start, size, 10) + 1
+        if start > 0 && bytes[start - 1] != 10 { continue }
+        let line = std.text.from_utf8_slice(bytes[start..pos - 1]) ?? continue
+        if line == "# omarchy:hidden=true" { return true }
+        if line.starts_with("# omarchy:group=") { group = line[16..line.len()].clone() }
+        if line.starts_with("# omarchy:name=") {
+            name = line[15..line.len()].clone()
+            named = true
+        }
+        if line.starts_with("# omarchy:aliases=") { aliases = line[18..line.len()].clone() }
+        if line.starts_with("# omarchy:alias=") { aliases = line[16..line.len()].clone() }
+    }
+    if named || !group.is_empty() {
+        let stem = file[8..file.len()].clone()
+        let dash = stem.find("-") ?? stem.len()
+        if group.is_empty() { group = stem[0..dash].clone() }
+        if !named && dash < stem.len() {
+            let tail = stem[dash + 1..stem.len()].clone()
+            name = tail.replace("-", " ")
+        }
+        let route = if name.is_empty() { "omarchy $group" } else { "omarchy $group $name" }
+        let fallback = stem.replace("-", " ")
+        if route != "omarchy $fallback" { out.push("R\t$file\t$route\n") }
+    }
+    for alias in aliases.split(" | ") {
+        let lo: u64 = if alias.starts_with(" ") { 1 } else { 0 }
+        let hi = alias.len()
+        if hi > lo && alias.ends_with(" ") { hi -= 1 }
+        if hi > lo {
+            let route = alias[lo..hi]
+            out.push("R\t$file\t$route\n")
+        }
+    }
+    false
+}
+
+// Match the iteration order of small Bash 5.3 associative arrays.
+priv fn bucket(route: str) -> u64 {
+    let h: u64 = 2166136261
+    for i in 0..route.len() { h = ((h * 16777619) ^ route.byte(i).to_u64()) % 1024 }
+    h
+}
+
+priv struct Extra {
+    route: str
+    order: u64
+}
+
+priv fn suggest(mut words: Vec<str>, word: str) {
+    if !word.is_empty() && !words.contains(word) { words.push(word.clone()) }
+}
+
+// Literal leading choices in #args and #subcommand usage, before any arguments.
+priv fn choices(mut words: Vec<str>, path: str) needs { std.sys.Fs } {
+    let data: Option<str> = try std.sys.Fs.read_text(path)
+    let text = data ?? return
+    let lines = text.split("\n")
+    let usage = ""
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if i >= 80 || (!line.trim().is_empty() && !line.trim().starts_with("#")) { break }
+        if line.starts_with("# omarchy:args=") && line.len() > 15 {
+            usage = line[15..line.len()].clone()
+            break
+        }
+        if line.starts_with("# omarchy:subcommand=") {
+            let end = line.find(" — ") ?? continue
+            if !usage.is_empty() { usage.push(" | ") }
+            usage.push(line[21..end])
+        }
+    }
+    for alt in usage.split(" | ") {
+        let end = alt.find(" ") ?? alt.len()
+        let token = alt[0..end].clone()
+        if !token.starts_with("[") && !token.starts_with("<") { suggest(mut words, token) }
+    }
+}
+
+priv fn complete(dir: str, prefix: str, records: str, current: str) -> str needs { std.sys.Fs, Permissions } {
+    let words = Vec.new<str>()
+    let routes = Vec.new<Extra>()
+    for line in records.split("\n") {
+        if line.starts_with("W\t") { suggest(mut words, line[2..line.len()].clone()) }
+        if line.starts_with("R\t") {
+            let fields = line.split("\t")
+            routes.push(Extra { route: fields[2].clone(), order: routes.len() })
+        }
+    }
+    if prefix == "omarchy-" { suggest(mut words, "commands") }
+    routes.sort_by(|a: Extra, b: Extra| -> Ordering {
+        if bucket(a.route) == bucket(b.route) { b.order.cmp(a.order) }
+        else { bucket(a.route).cmp(bucket(b.route)) }
+    })
+    let start = prefix.replace("-", " ")
+    for r in routes {
+        if r.route.starts_with(start) {
+            let tail = r.route[start.len()..r.route.len()]
+            let end = tail.find(" ") ?? tail.len()
+            suggest(mut words, tail[0..end].clone())
+        }
+    }
+    if prefix != "omarchy-" {
+        let path = std.path.join(dir, prefix[0..prefix.len() - 1].clone())
+        if executable(path) { choices(mut words, path) }
+    }
+    let output = ""
+    for word in words {
+        if word.starts_with(current) { output.push("$word\n") }
+    }
+    output
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, Permissions } {
+        let dir = std.os.env("TAB_BIN") ?? "/usr/bin"
+        let args = std.os.args()
+        let standalone = args.len() > 0
+        let prefix = if args.len() > 1 { "omarchy-${args[0]}-" }
+            else if standalone { "omarchy-" } else { std.os.env("TAB_PREFIX") ?? "omarchy-" }
+        let files = Vec.new<str>()
+        let entries = std.sys.Fs.list(dir)?
+        for entry in entries {
+            if !entry.name.starts_with("omarchy-") { continue }
+            if entry.kind == .Symlink {
+                let resolved: Option<str> = try std.sys.Fs.resolve(std.path.join(dir, entry.name))
+                let target = resolved ?? continue
+                let regular = try { std.sys.Fs.stat(target)?.kind == .File } catch { err => false }
+                if !regular { continue }
+            } else if entry.kind != .File { continue }
+            files.push(entry.name.clone())
+        }
+        files.sort()
+        let out = ""
+        let buffer = std.bytes.Bytes.with_capacity(8192)
+        let nested = false
+        let seen = Vec.new<str>()
+        for file in files {
+            let path = std.path.join(dir, file)
+            let hidden = metadata(path, file, mut buffer, mut out)
+            if prefix.is_empty() || !file.starts_with(prefix) || !executable(path) { continue }
+            nested = true
+            if hidden { continue }
+            let rest = file[prefix.len()..file.len()]
+            let end = rest.find("-") ?? rest.len()
+            let word = rest[0..end]
+            if !word.is_empty() && !seen.contains(word) {
+                seen.push(word.clone())
+                out.push("W\t$word\n")
+            }
+        }
+        if nested { out.push("N\n") }
+        if standalone {
+            let result = complete(dir, prefix, out, args[args.len() - 1])
+            std.sys.Stdio.write_out(result)?
+        } else { std.sys.Stdio.write_out(out)? }
+    }
+}

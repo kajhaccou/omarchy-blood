@@ -1,0 +1,114 @@
+namespace launcher
+
+@derive(std.Json)
+priv struct Entry {
+    id: str
+    name: str
+    generic: str
+    keywords: str
+    comment: str
+    hidden: bool
+}
+
+@derive(std.Json)
+priv struct Row {
+    index: u64
+    score: i64
+}
+
+// JS String.length and indexOf count UTF-16 code units.
+priv fn units(s: str) -> i64 {
+    if std.text.is_ascii(s) { return s.len().to_i64() }
+    std.utf16.utf8_to_utf16(s).len().to_i64()
+}
+
+priv fn position(s: str, q: str) -> i64 {
+    let n = s.find(q) ?? return -1
+    units(s[0..n])
+}
+
+priv fn acronym(s: str) -> str {
+    let result = std.bytes.Bytes.new()
+    let prev: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let camel = std.text.is_ascii_upper(c) && (std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev))
+        if std.text.is_ascii_alnum(c) && (!std.text.is_ascii_alnum(prev) || camel) {
+            result.push_byte(std.text.ascii_lower(c))
+        }
+        prev = c
+    }
+    result.to_str() ?? ""
+}
+
+priv fn score(e: Entry, name: str, q: str, terms: Vec<str>) -> i64 {
+    if q.is_empty() { return 0 }
+    let id = std.text.lower(e.id)
+    let a = position(name, q)
+    if a == 0 { return 10000 - units(name) }
+    let b = position(id, q)
+    if b == 0 { return 9500 - units(id) }
+    if a > 0 { return 8000 - a * 10 - units(name) }
+    if b > 0 { return 7600 - b * 10 - units(id) }
+    let text = std.text.lower("${e.name} ${e.generic} ${e.comment} ${e.keywords} ${e.id}")
+    let h = position(text, q)
+    if h >= 0 { return 6000 - h }
+    let initials = acronym("${e.name} ${e.generic} ${e.keywords} ${e.id}")
+    for term in terms {
+        if !text.contains(term) && (units(term) > 5 || !initials.contains(term)) { return -1 }
+    }
+    let k = position(initials, q)
+    if k == 0 { return 5000 - units(initials) }
+    if k > 0 { return 4600 - k * 10 - units(initials) }
+    4000 - units(name)
+}
+
+priv struct Hit {
+    index: u64
+    score: i64
+    key: str
+}
+
+priv fn search(entries: Vec<Entry>, query: str) -> Vec<Row> {
+    let q = std.text.lower(query.trim())
+    let terms = std.text.split_whitespace(q)
+    let hits = Vec.new<Hit>()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.hidden { continue }
+        let name = std.text.lower(if e.name.is_empty() { e.id } else { e.name })
+        if name.is_empty() { continue }
+        let rank = score(e, name, q, terms)
+        if rank >= 0 { hits.push(Hit { index: i, score: rank, key: name.clone() }) }
+    }
+    hits.sort_by(|a: Hit, b: Hit| -> Ordering {
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.key != b.key { a.key.cmp(b.key) }
+        else { a.index.cmp(b.index) }
+    })
+    let rows = Vec.new<Row>()
+    for hit in hits { rows.push(Row { index: hit.index, score: hit.score }) }
+    rows
+}
+
+// A single client sends one JSON line at a time and waits for each response.
+pub fn main() fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { std.sys.Host } {
+        let entries = Vec.new<Entry>()
+        let data = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut data)? > 0 {
+            if data.view_of()[data.len() - 1] != 10 { continue }
+            let line = data.to_str()?
+            if line.starts_with("[") {
+                entries = std.json.decode<Vec<Entry>>(line)?
+                std.sys.Stdio.write_out("ready\n")?
+            } else {
+                let query = std.json.decode<str>(line)?
+                let rows = search(entries, query)
+                std.sys.Stdio.write_out(std.json.encode(rows))?
+                std.sys.Stdio.write_out("\n")?
+            }
+            data.clear()
+        }
+    }
+}
